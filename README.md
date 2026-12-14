@@ -132,6 +132,16 @@ func WebSocketHandler(rpc *ws.JSONRPC2) fasthttp.RequestHandler {
 
 ```
 
+### Server behavior
+
+- `ServerMap.Handler` accepts `POST` only. When a `Content-Type` is set, it must be `application/json` or `text/json`.
+- JSON-RPC errors (including parse and invalid-request errors) are returned with HTTP status 200; non-POST requests get 405 and unsupported content types get 415.
+- Requests must have `"jsonrpc":"2.0"`, a string `method`, an `id` that is a string, number or `null` (when present), and `params` that is an object or array (when present).
+- Batch requests are limited to 32 items. Items are executed sequentially because they share the same `fasthttp.RequestCtx`.
+- The maximum request body size is controlled by fasthttp's `Server.MaxRequestBodySize`.
+- A handler panic is converted into a JSON-RPC internal error (`-32603`) instead of terminating the process.
+- `ParamsUnmarshal` leaves the target untouched when the request has no `params`.
+
 ### HTTP Request
 
 ```http request
@@ -189,6 +199,34 @@ Content-Type: application/json
 GET http://localhost:8080/mem
 
 ```
+
+### WebSocket cancellation
+
+Use `RegisterMethodContext` for work that should stop when a WebSocket client
+disconnects or a connection write fails. The method must cooperate with
+cancellation; an older method that does not observe the context can continue
+running after the WebSocket session ends. `HandleMessageContext` also accepts
+an explicit context for callers using the RPC processor directly.
+
+For example, with `context` and `time` added to the imports in the example:
+
+```go
+rpc.RegisterMethodContext("wait", func(ctx context.Context, _ *fastjson.Arena, _ *fastjson.Value) (interface{}, error) {
+	timer := time.NewTimer(time.Second)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return "done", nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+})
+```
+
+Each WebSocket connection processes at most 100 messages concurrently and
+admits at most 200 messages in total, including messages waiting to run. When
+that limit is exceeded, the server attempts to close the connection with
+WebSocket code 1013 (try again later).
 
 ### WebSocket Request
 

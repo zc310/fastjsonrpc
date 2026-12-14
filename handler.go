@@ -27,12 +27,12 @@ func Rpc(h Handler) fasthttp.RequestHandler {
 			return
 		}
 		c.setRequest(c.request)
-		if len(c.Method) == 0 {
+		if !c.validRequest() {
 			_, _ = c.w.Write(errInvalidRequest)
 			return
 		}
 
-		h(c)
+		c.invoke(h)
 
 		if c.Error == nil {
 			c.writeResult(c.w)
@@ -41,8 +41,6 @@ func Rpc(h Handler) fasthttp.RequestHandler {
 		}
 	}
 }
-
-var null = []byte("null")
 
 func Get(h Handler) fasthttp.RequestHandler {
 	return func(ctx *fasthttp.RequestCtx) {
@@ -54,9 +52,11 @@ func Get(h Handler) fasthttp.RequestHandler {
 
 		c.Ctx = ctx
 		ctx.Response.Header.Set("Content-Type", "application/json; charset=UTF-8")
-		c.id = null
+		// null must be copied: the pooled id buffer is appended to later and
+		// must never alias this value.
+		c.id = append(c.id[:0], "null"...)
 
-		h(c)
+		c.invoke(h)
 
 		if c.Error == nil {
 			c.writeResult(c.w)

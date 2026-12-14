@@ -31,7 +31,7 @@ type RequestCtx struct {
 
 func (p *RequestCtx) ParamsUnmarshal(v any) error {
 	if p.Params == nil {
-		return json.Unmarshal(p.Ctx.PostBody(), v)
+		return nil
 	}
 
 	b := bytebufferpool.Get()
@@ -49,6 +49,44 @@ func (p *RequestCtx) setRequest(a *fastjson.Value) {
 	if id := a.Get("id"); id != nil {
 		p.id = id.MarshalTo(p.id)
 	}
+}
+
+// validRequest reports whether the parsed value is a valid JSON-RPC 2.0 request.
+func (p *RequestCtx) validRequest() bool {
+	if p.request == nil || p.request.Type() != fastjson.TypeObject {
+		return false
+	}
+	if v := p.request.Get("jsonrpc"); v == nil || v.Type() != fastjson.TypeString || string(v.GetStringBytes()) != "2.0" {
+		return false
+	}
+	if len(p.Method) == 0 {
+		return false
+	}
+	if v := p.request.Get("id"); v != nil {
+		switch v.Type() {
+		case fastjson.TypeString, fastjson.TypeNumber, fastjson.TypeNull:
+		default:
+			return false
+		}
+	}
+	if v := p.request.Get("params"); v != nil {
+		switch v.Type() {
+		case fastjson.TypeObject, fastjson.TypeArray:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// invoke runs h, converting a panic into an internal JSON-RPC error.
+func (p *RequestCtx) invoke(h Handler) {
+	defer func() {
+		if recover() != nil {
+			p.Error = NewError(-32603, "Internal error")
+		}
+	}()
+	h(p)
 }
 
 func (p *RequestCtx) writeResult(w io.Writer) {
@@ -91,8 +129,8 @@ func (p *RequestCtx) writeError(w io.Writer) {
 				writenewError(w, p.id, err.Code, err.Message, v)
 			default:
 				b := bytebufferpool.Get()
-				if p.Error = json.NewEncoder(b).Encode(err.Data); p.Error != nil {
-					p.writeError(w)
+				if encErr := json.NewEncoder(b).Encode(err.Data); encErr != nil {
+					writenewError(w, p.id, -32000, encErr.Error(), nil)
 				} else {
 					writenewError(w, p.id, err.Code, err.Message, b.B)
 				}
@@ -109,8 +147,11 @@ func (p *RequestCtx) writeError(w io.Writer) {
 		writerpcError(w, p.id, err)
 	default:
 		b := bytebufferpool.Get()
-		_ = json.NewEncoder(b).Encode(p.Error)
-		writerpcError(w, p.id, b.B)
+		if encErr := json.NewEncoder(b).Encode(p.Error); encErr != nil {
+			writenewError(w, p.id, -32603, "Internal error", nil)
+		} else {
+			writerpcError(w, p.id, b.B)
+		}
 		bytebufferpool.Put(b)
 	}
 
@@ -136,6 +177,9 @@ func putContext(p *RequestCtx) {
 	bytebufferpool.Put(p.w)
 	p.w = nil
 	p.id = p.id[:0]
+	p.request = nil
+	p.Params = nil
+	p.Method = nil
 	p.Error = nil
 	p.Result = nil
 	p.Ctx = nil
@@ -144,7 +188,6 @@ func putContext(p *RequestCtx) {
 }
 
 type batchBuffer struct {
-	wg sync.WaitGroup
 	B  []*bytebufferpool.ByteBuffer
 	Ct []*RequestCtx
 	w  *bytebufferpool.ByteBuffer

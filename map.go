@@ -11,10 +11,11 @@ import (
 var typeOfContext = reflect.TypeOf(&RequestCtx{})
 
 type service struct {
-	name   string             // name of service
-	rcvr   reflect.Value      // receiver of methods for the service
-	typ    reflect.Type       // type of the receiver
-	method map[string]Handler // registered methods
+	name   string // name of service
+	rcvr   reflect.Value
+	typ    reflect.Type
+	mu     sync.RWMutex
+	method map[string]Handler
 }
 
 type ServerMap struct {
@@ -28,22 +29,31 @@ func (p *ServerMap) Register(rcvr any) error {
 func (p *ServerMap) RegisterName(name string, rcvr any) error {
 	return p.register(rcvr, name, true)
 }
+
 func (p *ServerMap) RegisterHandler(method string, handler Handler) {
-	var s *service
 	t, ok := p.serviceMap.Load("~")
 	if !ok {
-		s = new(service)
-		s.method = make(map[string]Handler)
-		p.serviceMap.Store("~", s)
-	} else {
-		s = t.(*service)
+		ns := &service{method: make(map[string]Handler)}
+		t, _ = p.serviceMap.LoadOrStore("~", ns)
 	}
+	s := t.(*service)
+	s.mu.Lock()
 	s.method[method] = handler
+	s.mu.Unlock()
 }
+
 func (p *ServerMap) register(rcvr any, name string, useName bool) error {
+	if rcvr == nil {
+		return errors.New("rpc.Register: nil receiver")
+	}
+	v := reflect.ValueOf(rcvr)
+	if v.Kind() == reflect.Ptr && v.IsNil() {
+		return errors.New("rpc.Register: nil receiver")
+	}
+
 	s := new(service)
 	s.typ = reflect.TypeOf(rcvr)
-	s.rcvr = reflect.ValueOf(rcvr)
+	s.rcvr = v
 	sname := name
 	if !useName {
 		sname = reflect.Indirect(s.rcvr).Type().Name()
@@ -80,7 +90,9 @@ func (p *ServerMap) getFun(m string) (h Handler) {
 		return
 	}
 	svc := s.(*service)
+	svc.mu.RLock()
 	h = svc.method[methodName]
+	svc.mu.RUnlock()
 	return
 }
 
@@ -89,7 +101,7 @@ func suitableMethods(s *service) map[string]Handler {
 	for m := 0; m < s.typ.NumMethod(); m++ {
 		method := s.typ.Method(m)
 
-		if method.Type.NumIn() != 2 {
+		if method.Type.NumIn() != 2 || method.Type.NumOut() != 0 {
 			continue
 		}
 

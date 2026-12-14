@@ -1,27 +1,47 @@
 package fastjsonrpc
 
 import (
-	"fmt"
+	"bytes"
 
 	"github.com/valyala/fasthttp"
 	"github.com/valyala/fastjson"
 )
 
+const maxBatchSize = 32
+
 func (p *ServerMap) Handler(ctx *fasthttp.RequestCtx) {
 	ctx.Response.Header.Set("Content-Type", "application/json; charset=UTF-8")
-	defer func() {
-		if recover() != nil {
-			_, _ = ctx.Write(errInternal)
-		}
-	}()
+	if !ctx.IsPost() {
+		ctx.SetStatusCode(fasthttp.StatusMethodNotAllowed)
+		ctx.SetBodyString("Method Not Allowed")
+		return
+	}
+	if ct := ctx.Request.Header.ContentType(); len(ct) > 0 && !isJSONContentType(ct) {
+		ctx.SetStatusCode(fasthttp.StatusUnsupportedMediaType)
+		ctx.SetBodyString("Unsupported Media Type - expected application/json")
+		return
+	}
+
 	c := getContext()
 	c.Ctx = ctx
+	defer func() {
+		if recover() != nil {
+			ctx.Response.ResetBody()
+			_, _ = ctx.Write(errInternal)
+		}
+		putContext(c)
+	}()
 
 	p.call(ctx, c)
 
 	_, _ = c.w.WriteTo(ctx)
-	putContext(c)
 }
+
+func isJSONContentType(ct []byte) bool {
+	ct = bytes.TrimSpace(bytes.ToLower(ct))
+	return bytes.HasPrefix(ct, []byte("application/json")) || bytes.HasPrefix(ct, []byte("text/json"))
+}
+
 func (p *ServerMap) call(ctx *fasthttp.RequestCtx, c *RequestCtx) {
 	var err error
 	if c.request, err = c.pr.ParseBytes(ctx.PostBody()); err != nil {
@@ -32,7 +52,7 @@ func (p *ServerMap) call(ctx *fasthttp.RequestCtx, c *RequestCtx) {
 	if c.request.Type() == fastjson.TypeArray {
 		var a []*fastjson.Value
 		a, _ = c.request.Array()
-		if len(a) > 32 || len(a) == 0 {
+		if len(a) > maxBatchSize || len(a) == 0 {
 			_, _ = c.w.Write(errInvalidRequest)
 			return
 		}
@@ -46,7 +66,7 @@ func (p *ServerMap) call(ctx *fasthttp.RequestCtx, c *RequestCtx) {
 	}
 
 	c.setRequest(c.request)
-	if len(c.Method) == 0 {
+	if !c.validRequest() {
 		_, _ = c.w.Write(errInvalidRequest)
 		return
 	}
@@ -57,7 +77,7 @@ func (p *ServerMap) call(ctx *fasthttp.RequestCtx, c *RequestCtx) {
 		c.writeError(c.w)
 		return
 	}
-	f(c)
+	c.invoke(f)
 
 	if c.Error == nil {
 		c.writeResult(c.w)
@@ -65,6 +85,9 @@ func (p *ServerMap) call(ctx *fasthttp.RequestCtx, c *RequestCtx) {
 		c.writeError(c.w)
 	}
 }
+
+// batch runs items sequentially. fasthttp.RequestCtx is not safe for
+// concurrent use, and every item shares the request's ctx.
 func (p *ServerMap) batch(a []*fastjson.Value, ctx *RequestCtx) {
 	bf := getBatchBuffer(len(a))
 
@@ -73,7 +96,7 @@ func (p *ServerMap) batch(a []*fastjson.Value, ctx *RequestCtx) {
 		ct.Ctx = ctx.Ctx
 
 		ct.setRequest(sc)
-		if ct.request.Type() != fastjson.TypeObject || len(ct.Method) == 0 {
+		if !ct.validRequest() {
 			_, _ = bf.B[i].Write(errInvalidRequest)
 			continue
 		}
@@ -84,23 +107,14 @@ func (p *ServerMap) batch(a []*fastjson.Value, ctx *RequestCtx) {
 			continue
 		}
 
-		bf.wg.Add(1)
+		ct.invoke(f)
 
-		go func(index int) {
-			cc := bf.Ct[index]
-
-			f(cc)
-
-			if cc.Error == nil {
-				cc.writeResult(bf.B[index])
-			} else {
-				cc.writeError(bf.B[index])
-			}
-
-			bf.wg.Done()
-		}(i)
+		if ct.Error == nil {
+			ct.writeResult(bf.B[i])
+		} else {
+			ct.writeError(bf.B[i])
+		}
 	}
-	bf.wg.Wait()
 
 	_, _ = bf.w.WriteString("[")
 	var n int
@@ -116,7 +130,7 @@ func (p *ServerMap) batch(a []*fastjson.Value, ctx *RequestCtx) {
 	}
 
 	if n > 0 {
-		_, _ = fmt.Fprintf(bf.w, "]")
+		_, _ = bf.w.WriteString("]")
 		_, _ = bf.w.WriteTo(ctx.Ctx)
 	}
 

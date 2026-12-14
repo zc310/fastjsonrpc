@@ -211,12 +211,8 @@ func (j *JSONRPC2) RegisterTestService(prefix ...string) {
 	}
 
 	// 同时注册一些无前缀的常用方法
-	j.RegisterMethodFunc("ping", func(params *fastjson.Value) (interface{}, error) {
-		return testService.Ping(nil, params)
-	})
-	j.RegisterMethodFunc("echo", func(params *fastjson.Value) (interface{}, error) {
-		return testService.Echo(nil, params)
-	})
+	j.RegisterMethod("ping", testService.Ping)
+	j.RegisterMethod("echo", testService.Echo)
 
-	slog.Info("Test service registered with prefix: ", servicePrefix)
+	slog.Info("Test service registered", "prefix", servicePrefix)
 }

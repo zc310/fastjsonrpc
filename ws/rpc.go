@@ -1,6 +1,7 @@
 package ws
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"reflect"
@@ -20,9 +21,12 @@ import (
 // RPCMethod RPC 方法类型
 type RPCMethod func(arena *fastjson.Arena, params *fastjson.Value) (interface{}, error)
 
+// RPCMethodContext is an RPC method that can stop work when its context is canceled.
+type RPCMethodContext func(ctx context.Context, arena *fastjson.Arena, params *fastjson.Value) (interface{}, error)
+
 // JSONRPC2 JSON-RPC 2.0 处理器
 type JSONRPC2 struct {
-	methods    map[string]RPCMethod
+	methods    map[string]RPCMethodContext
 	mu         sync.RWMutex
 	parserPool fastjson.ParserPool
 	arenaPool  fastjson.ArenaPool
@@ -31,12 +35,24 @@ type JSONRPC2 struct {
 // NewJSONRPC2 创建新的 JSON-RPC 2.0 实例
 func NewJSONRPC2() *JSONRPC2 {
 	return &JSONRPC2{
-		methods: make(map[string]RPCMethod),
+		methods: make(map[string]RPCMethodContext),
 	}
 }
 
 // RegisterMethod 注册 RPC 方法
 func (j *JSONRPC2) RegisterMethod(name string, method RPCMethod) {
+	j.RegisterMethodContext(name, withoutContext(method))
+}
+
+func withoutContext(method RPCMethod) RPCMethodContext {
+	return func(_ context.Context, arena *fastjson.Arena, params *fastjson.Value) (interface{}, error) {
+		return method(arena, params)
+	}
+}
+
+// RegisterMethodContext registers a method that receives the request context.
+// WebSocket requests are canceled when the connection closes.
+func (j *JSONRPC2) RegisterMethodContext(name string, method RPCMethodContext) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	j.methods[name] = method
@@ -44,15 +60,24 @@ func (j *JSONRPC2) RegisterMethod(name string, method RPCMethod) {
 
 // RegisterMethodFunc 注册 RPC 方法（函数适配器）
 func (j *JSONRPC2) RegisterMethodFunc(name string, method func(params *fastjson.Value) (interface{}, error)) {
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	j.methods[name] = func(arena *fastjson.Arena, params *fastjson.Value) (interface{}, error) {
+	j.RegisterMethod(name, func(arena *fastjson.Arena, params *fastjson.Value) (interface{}, error) {
 		return method(params)
-	}
+	})
 }
 
 // HandleMessage 处理 JSON-RPC 消息
 func (j *JSONRPC2) HandleMessage(message []byte) ([]byte, error) {
+	return j.HandleMessageContext(context.Background(), message)
+}
+
+// HandleMessageContext handles a JSON-RPC message using ctx for registered
+// context-aware methods. Cancellation is cooperative: methods must observe ctx.
+// If ctx is canceled, processing stops and the context error is returned.
+func (j *JSONRPC2) HandleMessageContext(ctx context.Context, message []byte) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	// 从池中获取解析器和 arena
 	parser := j.parserPool.Get()
 	defer j.parserPool.Put(parser)
@@ -61,27 +86,30 @@ func (j *JSONRPC2) HandleMessage(message []byte) ([]byte, error) {
 	defer j.arenaPool.Put(arena)
 
 	value, err := parser.ParseBytes(message)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
 	if err != nil {
 		return j.createParseError()
 	}
 
-	return j.handleParsedValue(arena, value)
+	return j.handleParsedValue(ctx, arena, value)
 }
 
 // handleParsedValue 处理已解析的 JSON 值
-func (j *JSONRPC2) handleParsedValue(arena *fastjson.Arena, value *fastjson.Value) ([]byte, error) {
+func (j *JSONRPC2) handleParsedValue(ctx context.Context, arena *fastjson.Arena, value *fastjson.Value) ([]byte, error) {
 	switch value.Type() {
 	case fastjson.TypeArray:
-		return j.handleBatchRequest(value)
+		return j.handleBatchRequest(ctx, value)
 	case fastjson.TypeObject:
-		return j.handleSingleRequest(arena, value)
+		return j.handleSingleRequest(ctx, arena, value)
 	default:
 		return j.createErrorResponse(nil, -32600, "Invalid Request", "Request must be object or array")
 	}
 }
 
 // handleBatchRequest 处理批量请求
-func (j *JSONRPC2) handleBatchRequest(batchValue *fastjson.Value) ([]byte, error) {
+func (j *JSONRPC2) handleBatchRequest(ctx context.Context, batchValue *fastjson.Value) ([]byte, error) {
 	array, err := batchValue.Array()
 	if err != nil {
 		return j.createInvalidRequestError()
@@ -95,6 +123,9 @@ func (j *JSONRPC2) handleBatchRequest(batchValue *fastjson.Value) ([]byte, error
 	responses := make([][]byte, 0, len(array))
 
 	for _, item := range array {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if item.Type() != fastjson.TypeObject {
 			// 创建错误响应
 			errorResponse, _ := j.createInvalidRequestError()
@@ -103,10 +134,13 @@ func (j *JSONRPC2) handleBatchRequest(batchValue *fastjson.Value) ([]byte, error
 		}
 
 		itemArena := j.arenaPool.Get()
-		response, err := j.handleSingleRequest(itemArena, item)
+		response, err := j.handleSingleRequest(ctx, itemArena, item)
 		j.arenaPool.Put(itemArena)
 
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
 			// 创建内部错误响应
 			errorResponse, _ := j.createInternalError(nil, err.Error())
 			responses = append(responses, errorResponse)
@@ -116,6 +150,9 @@ func (j *JSONRPC2) handleBatchRequest(batchValue *fastjson.Value) ([]byte, error
 		// 如果是通知（response == nil），则不添加到结果中
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if len(responses) == 0 {
 		return nil, nil
 	}
@@ -165,7 +202,10 @@ func (j *JSONRPC2) createInternalError(id *fastjson.Value, data interface{}) ([]
 }
 
 // handleSingleRequest 处理单个请求
-func (j *JSONRPC2) handleSingleRequest(arena *fastjson.Arena, value *fastjson.Value) ([]byte, error) {
+func (j *JSONRPC2) handleSingleRequest(ctx context.Context, arena *fastjson.Arena, value *fastjson.Value) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	// 验证 JSON-RPC 版本
 	jsonrpcVal := value.Get("jsonrpc")
 	if jsonrpcVal == nil || jsonrpcVal.Type() != fastjson.TypeString {
@@ -187,12 +227,21 @@ func (j *JSONRPC2) handleSingleRequest(arena *fastjson.Arena, value *fastjson.Va
 	var id *fastjson.Value
 	if value.Exists("id") {
 		id = value.Get("id")
+		switch id.Type() {
+		case fastjson.TypeString, fastjson.TypeNumber, fastjson.TypeNull:
+		default:
+			return j.createInvalidRequestError()
+		}
+	}
+
+	if params := value.Get("params"); params != nil && params.Type() != fastjson.TypeObject && params.Type() != fastjson.TypeArray {
+		return j.createInvalidRequestError()
 	}
 
 	// 处理通知（没有 ID 的请求）
 	if id == nil {
-		j.handleNotification(methodName, value.Get("params"))
-		return nil, nil
+		j.handleNotification(ctx, arena, methodName, value.Get("params"))
+		return nil, ctx.Err()
 	}
 
 	// 查找方法
@@ -205,7 +254,10 @@ func (j *JSONRPC2) handleSingleRequest(arena *fastjson.Arena, value *fastjson.Va
 	}
 
 	// 调用方法
-	result, err := method(arena, value.Get("params"))
+	result, err := method(ctx, arena, value.Get("params"))
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
 	if err != nil {
 		var rpcErr *RPCError
 		if errors.As(err, &rpcErr) {
@@ -219,19 +271,13 @@ func (j *JSONRPC2) handleSingleRequest(arena *fastjson.Arena, value *fastjson.Va
 }
 
 // handleNotification 处理通知
-func (j *JSONRPC2) handleNotification(methodName string, params *fastjson.Value) {
+func (j *JSONRPC2) handleNotification(ctx context.Context, arena *fastjson.Arena, methodName string, params *fastjson.Value) {
 	j.mu.RLock()
 	method, exists := j.methods[methodName]
 	j.mu.RUnlock()
 
 	if exists {
-		go func() {
-			// 为异步处理创建新的 arena
-			asyncArena := j.arenaPool.Get()
-			defer j.arenaPool.Put(asyncArena)
-
-			_, _ = method(asyncArena, params)
-		}()
+		_, _ = method(ctx, arena, params)
 	}
 }
 
@@ -436,7 +482,7 @@ func (j *JSONRPC2) RegisterObject(obj interface{}, prefix ...string) error {
 		wrapper := j.createNewMethodWrapper(objValue, method)
 
 		// 注册方法
-		j.methods[methodName] = wrapper
+		j.methods[methodName] = withoutContext(wrapper)
 	}
 
 	return nil
@@ -480,7 +526,7 @@ func (j *JSONRPC2) RegisterObjectMethods(obj interface{}, methodNames []string, 
 		wrapper := j.createNewMethodWrapper(objValue, method)
 
 		// 注册方法
-		j.methods[fullMethodName] = wrapper
+		j.methods[fullMethodName] = withoutContext(wrapper)
 	}
 
 	return nil

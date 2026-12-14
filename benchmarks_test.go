@@ -15,7 +15,7 @@ func BenchmarkEchoHandler(b *testing.B) {
 
 	ctx := new(fasthttp.RequestCtx)
 	ctx.Request.Header.SetMethod(fasthttp.MethodPost)
-	ctx.Request.SetBodyString(`{"jsonrpc":"2.0","method":"echo","params":"hello","id":3}`)
+	ctx.Request.SetBodyString(`{"jsonrpc":"2.0","method":"echo","params":{"hello":"world"},"id":3}`)
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
@@ -71,8 +71,7 @@ func BenchmarkBatchSumHandler(b *testing.B) {
 
 	ctx := new(fasthttp.RequestCtx)
 	ctx.Request.Header.SetMethod(fasthttp.MethodPost)
-	ctx.Request.SetBodyString(`k
-[
+	ctx.Request.SetBodyString(`[
   { "jsonrpc": "2.0", "method": "sum", "params": { "a": 3, "b": 3 }, "id": 3 },
   { "jsonrpc": "2.0", "method": "sum", "params": { "a": 6, "b": 6 }, "id": 6 },
   { "jsonrpc": "2.0", "method": "sum", "params": { "a": 9, "b": 9 }, "id": 9 }
